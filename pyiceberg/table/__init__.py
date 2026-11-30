@@ -56,8 +56,14 @@ from pyiceberg.manifest import (
     ManifestEntryStatus,
     ManifestFile,
 )
-from pyiceberg.partitioning import PARTITION_FIELD_ID_START, UNPARTITIONED_PARTITION_SPEC, PartitionKey, PartitionSpec
-from pyiceberg.schema import Schema
+from pyiceberg.partitioning import (
+    PARTITION_FIELD_ID_START,
+    UNPARTITIONED_PARTITION_SPEC,
+    PartitionKey,
+    PartitionSpec,
+    _assign_fresh_partition_spec_ids_for_replace,
+)
+from pyiceberg.schema import Schema, _assign_fresh_schema_ids_for_replace
 from pyiceberg.table.delete_file_index import DeleteFileIndex
 from pyiceberg.table.inspect import InspectTable
 from pyiceberg.table.labels import Labels
@@ -66,7 +72,7 @@ from pyiceberg.table.maintenance import MaintenanceTable
 from pyiceberg.table.metadata import INITIAL_SEQUENCE_NUMBER, TableMetadata
 from pyiceberg.table.metadata_columns import project_schema, split_selected_fields
 from pyiceberg.table.name_mapping import NameMapping
-from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef
+from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef, SnapshotRefType
 from pyiceberg.table.snapshots import (
     Operation,
     Snapshot,
@@ -75,17 +81,23 @@ from pyiceberg.table.snapshots import (
     is_ancestor_of,
     is_parent_ancestor_of,
 )
-from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, SortOrder
+from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, UNSORTED_SORT_ORDER_ID, SortOrder, assign_fresh_sort_order_ids
 from pyiceberg.table.update import (
     AddPartitionSpecUpdate,
     AddSchemaUpdate,
     AddSnapshotUpdate,
     AddSortOrderUpdate,
     AssertCreate,
+    AssertCurrentSchemaId,
+    AssertDefaultSortOrderId,
+    AssertDefaultSpecId,
+    AssertLastAssignedFieldId,
+    AssertLastAssignedPartitionId,
     AssertRefSnapshotId,
     AssertTableUUID,
     AssignUUIDUpdate,
     RemovePropertiesUpdate,
+    RemoveSnapshotRefUpdate,
     SetCurrentSchemaUpdate,
     SetDefaultSortOrderUpdate,
     SetDefaultSpecUpdate,
@@ -1380,6 +1392,189 @@ class CreateTableTransaction(Transaction):
                 updates=self._updates,
                 requirements=(AssertCreate(),),
             )
+
+        self._updates = ()
+        self._requirements = ()
+
+        return self._table
+
+
+class ReplaceTableTransaction(Transaction):
+    """A transaction that replaces the definition of an existing table.
+
+    The table keeps its UUID and history, including its snapshots, schemas, partition specs, sort orders,
+    and refs other than the main branch. The main branch is removed, so the table is empty unless data
+    is written in the transaction, and the new schema, partition spec, sort order, location and
+    properties are set.
+    """
+
+    def __init__(
+        self,
+        table: Table,
+        schema: Schema,
+        location: str | None = None,
+        partition_spec: PartitionSpec = UNPARTITIONED_PARTITION_SPEC,
+        sort_order: SortOrder = UNSORTED_SORT_ORDER,
+        properties: Properties = EMPTY_DICT,
+    ):
+        """Open a transaction to replace the definition of a table.
+
+        Args:
+            table: The table to replace.
+            schema: The new schema.
+            location: The new location, defaults to the current location.
+            partition_spec: The new partition spec, with source IDs referencing `schema`.
+            sort_order: The new sort order, with source IDs referencing `schema`.
+            properties: The properties to set. Existing properties that are not set are kept.
+        """
+        super().__init__(table, autocommit=False)
+        # The replace builds on the table's metadata as of now, even if the table is updated before the replace commits
+        self._base_metadata = table.metadata
+        self._replaced = False
+        self._initial_changes(schema, location, partition_spec, sort_order, properties)
+
+    @property
+    def table_metadata(self) -> TableMetadata:
+        if self._replaced:
+            return super().table_metadata
+        return update_table_metadata(self._base_metadata, self._updates)
+
+    def _initial_changes(
+        self,
+        schema: Schema,
+        location: str | None,
+        partition_spec: PartitionSpec,
+        sort_order: SortOrder,
+        properties: Properties,
+    ) -> None:
+        """Set the initial changes that replace the definition of the table."""
+        base = self._base_metadata
+
+        format_version = int(properties.get(TableProperties.FORMAT_VERSION, base.format_version))
+        if format_version != base.format_version:
+            raise ValueError(
+                f"Cannot change the format version of a v{base.format_version} table to v{format_version} in a replace, "
+                "upgrade the table first"
+            )
+
+        if MAIN_BRANCH in base.refs:
+            self._updates += (RemoveSnapshotRefUpdate(ref_name=MAIN_BRANCH),)
+
+        fresh_schema = _assign_fresh_schema_ids_for_replace(schema, base.schema(), base.last_column_id)
+        fresh_schema.check_format_version_compatibility(format_version)
+        if (schema_id := next((s.schema_id for s in base.schemas if s == fresh_schema), None)) is not None:
+            self._updates += (SetCurrentSchemaUpdate(schema_id=schema_id),)
+        else:
+            new_schema = Schema(
+                *fresh_schema.fields,
+                schema_id=max(s.schema_id for s in base.schemas) + 1,
+                identifier_field_ids=fresh_schema.identifier_field_ids,
+            )
+            self._updates += (AddSchemaUpdate(schema_=new_schema), SetCurrentSchemaUpdate(schema_id=-1))
+
+        fresh_spec = _assign_fresh_partition_spec_ids_for_replace(
+            partition_spec,
+            schema,
+            fresh_schema,
+            format_version=base.format_version,
+            current_spec=base.spec(),
+            specs=base.partition_specs,
+            last_partition_id=base.last_partition_id or PARTITION_FIELD_ID_START - 1,
+        )
+        if (spec_id := next((s.spec_id for s in base.partition_specs if fresh_spec.compatible_with(s)), None)) is not None:
+            self._updates += (SetDefaultSpecUpdate(spec_id=spec_id),)
+        else:
+            new_spec = PartitionSpec(*fresh_spec.fields, spec_id=max(s.spec_id for s in base.partition_specs) + 1)
+            self._updates += (AddPartitionSpecUpdate(spec=new_spec), SetDefaultSpecUpdate(spec_id=-1))
+
+        fresh_sort_order = assign_fresh_sort_order_ids(sort_order, schema, fresh_schema)
+        if fresh_sort_order.is_unsorted:
+            # A table created with a sort order has no unsorted order
+            if base.sort_order_by_id(UNSORTED_SORT_ORDER_ID) is None:
+                self._updates += (AddSortOrderUpdate(sort_order=UNSORTED_SORT_ORDER),)
+            # Set by ID since -1 resolves to the highest order ID, which the unsorted order may not have
+            self._updates += (SetDefaultSortOrderUpdate(sort_order_id=UNSORTED_SORT_ORDER_ID),)
+        elif (
+            sort_order_id := next((o.order_id for o in base.sort_orders if o.fields == fresh_sort_order.fields), None)
+        ) is not None:
+            self._updates += (SetDefaultSortOrderUpdate(sort_order_id=sort_order_id),)
+        else:
+            new_sort_order = SortOrder(
+                *fresh_sort_order.fields,
+                order_id=max((o.order_id for o in base.sort_orders), default=UNSORTED_SORT_ORDER_ID) + 1,
+            )
+            self._updates += (AddSortOrderUpdate(sort_order=new_sort_order), SetDefaultSortOrderUpdate(sort_order_id=-1))
+
+        new_location = location.rstrip("/") if location else base.location
+        if new_location != base.location:
+            self._updates += (SetLocationUpdate(location=new_location),)
+
+        updates = {key: value for key, value in properties.items() if key != TableProperties.FORMAT_VERSION}
+        if updates:
+            self._updates += (SetPropertiesUpdate(updates=updates),)
+
+        # Check the updates here, since a replace that writes nothing never applies them on the client for REST catalogs
+        update_table_metadata(base, self._updates)
+
+    def _replace_requirements(self) -> tuple[TableRequirement, ...]:
+        """Return the requirements to replace the table."""
+        base = self._base_metadata
+        # The replace takes its IDs and sequence number from the base metadata, and would undo a concurrent commit to main
+        # or a concurrent change to the current schema, spec or sort order, so these must be unchanged
+        requirements: tuple[TableRequirement, ...] = (
+            AssertTableUUID(uuid=base.table_uuid),
+            AssertLastAssignedFieldId(last_assigned_field_id=base.last_column_id),
+            AssertCurrentSchemaId(current_schema_id=base.current_schema_id),
+            AssertLastAssignedPartitionId(last_assigned_partition_id=base.last_partition_id),
+            AssertDefaultSpecId(default_spec_id=base.default_spec_id),
+            AssertDefaultSortOrderId(default_sort_order_id=base.default_sort_order_id),
+        )
+        # Every branch must be unchanged too, since a commit to any of them would make the sequence number stale, and so
+        # must the refs that the transaction writes or removes, so that a concurrent change to them isn't lost
+        branches = [name for name, ref in base.refs.items() if ref.snapshot_ref_type == SnapshotRefType.BRANCH]
+        ref_updates = (SetSnapshotRefUpdate, RemoveSnapshotRefUpdate)
+        written_refs = [update.ref_name for update in self._updates if isinstance(update, ref_updates)]
+        for ref_name in dict.fromkeys([MAIN_BRANCH, *branches, *written_refs]):
+            ref = base.refs.get(ref_name)
+            requirements += (AssertRefSnapshotId(ref=ref_name, snapshot_id=ref.snapshot_id if ref else None),)
+        return requirements
+
+    def commit_transaction(self) -> Table:
+        """Commit the changes to the catalog.
+
+        In the case of a ReplaceTableTransaction, the commit fails if a branch or the current schema,
+        partition spec or sort order of the table changed since the transaction was created.
+        The requirements of the operations in the transaction are dropped, as they apply to the new
+        definition of the table rather than to the table in the catalog. Once the table is replaced,
+        later changes in the transaction are committed like those of any other transaction.
+
+        Returns:
+            The table with the updates applied.
+        """
+        if self._replaced:
+            return super().commit_transaction()
+        if self._failed:
+            raise RuntimeError("This transaction failed to commit and cannot be reused; create a new transaction.")
+        if len(self._updates) > 0:
+            try:
+                try:
+                    self._table._do_commit(  # pylint: disable=W0212
+                        updates=self._updates,
+                        requirements=self._replace_requirements(),
+                    )
+                except (CommitFailedException, ValidationException) as e:
+                    # The catalog can apply a commit and still report failure, for example when the response is
+                    # lost, so check before deleting the files written for it
+                    if not (isinstance(e, CommitFailedException) and self._snapshot_producers and self._attempt_landed()):
+                        for producer in self._snapshot_producers:
+                            producer._clean_all_uncommitted()
+                        raise
+            except Exception:
+                self._failed = True
+                raise
+
+            self._snapshot_producers = []
+            self._replaced = True
 
         self._updates = ()
         self._requirements = ()

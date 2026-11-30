@@ -24,6 +24,7 @@ import os
 from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
@@ -34,22 +35,35 @@ from sqlalchemy.exc import IntegrityError
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import (
     CommitFailedException,
+    CommitStateUnknownException,
     NamespaceAlreadyExistsError,
     NamespaceNotEmptyError,
     NoSuchNamespaceError,
     NoSuchTableError,
     TableAlreadyExistsError,
 )
+from pyiceberg.exceptions import ValidationError as IcebergValidationError
 from pyiceberg.io.pyarrow import _dataframe_to_data_files, schema_to_pyarrow
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
-from pyiceberg.table import Table, TableProperties
+from pyiceberg.table import ReplaceTableTransaction, Table, TableProperties
 from pyiceberg.table.snapshots import Operation
-from pyiceberg.table.sorting import NullOrder, SortDirection, SortField, SortOrder
+from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, NullOrder, SortDirection, SortField, SortOrder
 from pyiceberg.table.update import AddSchemaUpdate, SetCurrentSchemaUpdate
-from pyiceberg.transforms import BucketTransform, IdentityTransform
+from pyiceberg.table.update.snapshot import ManageSnapshots
+from pyiceberg.transforms import BucketTransform, DayTransform, IdentityTransform, VoidTransform
 from pyiceberg.typedef import Identifier
-from pyiceberg.types import BooleanType, DoubleType, IntegerType, LongType, NestedField, StringType
+from pyiceberg.types import (
+    BooleanType,
+    DoubleType,
+    IntegerType,
+    ListType,
+    LongType,
+    NestedField,
+    StringType,
+    StructType,
+    TimestampNanoType,
+)
 
 
 # Name parsing tests
@@ -186,6 +200,560 @@ def test_create_table_transaction(catalog: Catalog, format_version: int) -> None
     tbl = catalog.load_table(identifier=identifier)
     assert tbl.format_version == format_version
     assert len(tbl.scan().to_arrow()) == 6
+
+
+REPLACE_TABLE_SCHEMA = Schema(
+    NestedField(field_id=1, name="id", field_type=LongType(), required=False),
+    NestedField(field_id=2, name="data", field_type=StringType(), required=False),
+)
+REPLACE_TABLE_SCHEMA_WITH_EXTRA = Schema(
+    *REPLACE_TABLE_SCHEMA.fields, NestedField(field_id=3, name="extra", field_type=BooleanType(), required=False)
+)
+REPLACE_TABLE_SPEC = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="id"))
+
+
+def _create_table_to_replace(catalog: Catalog, identifier: Identifier, **kwargs: Any) -> Table:
+    catalog.create_namespace_if_not_exists(Catalog.namespace_from(identifier))
+    return catalog.create_table(identifier, REPLACE_TABLE_SCHEMA, **kwargs)
+
+
+def _rows(schema: Schema, *ids: int) -> pa.Table:
+    return pa.Table.from_pylist([{"id": i, "data": str(i)} for i in ids], schema=schema.as_arrow())
+
+
+def test_replace_table_transaction(catalog: Catalog, test_table_identifier: Identifier) -> None:
+    table = _create_table_to_replace(catalog, test_table_identifier)
+    table.append(_rows(table.schema(), 1, 2))
+    original_snapshot = table.current_snapshot()
+    assert original_snapshot is not None
+
+    # Reorder the columns and add one, from PyArrow so that the schema has no field IDs
+    schema = pa.schema([pa.field("data", pa.large_string()), pa.field("extra", pa.bool_()), pa.field("id", pa.int64())])
+    txn = catalog.replace_table_transaction(test_table_identifier, schema=schema)
+    txn.append(pa.Table.from_pylist([{"data": "3", "extra": True, "id": 3}], schema=schema))
+    assert catalog.load_table(test_table_identifier).metadata == table.metadata
+
+    replaced = txn.commit_transaction()
+
+    assert replaced.metadata == catalog.load_table(test_table_identifier).metadata
+    assert replaced.metadata.table_uuid == table.metadata.table_uuid
+    assert replaced.location() == table.location()
+    assert replaced.schema().schema_id == 1
+    assert replaced.schema() == Schema(
+        NestedField(field_id=2, name="data", field_type=StringType(), required=False),
+        NestedField(field_id=3, name="extra", field_type=BooleanType(), required=False),
+        NestedField(field_id=1, name="id", field_type=LongType(), required=False),
+    )
+    snapshot = replaced.current_snapshot()
+    assert snapshot is not None
+    assert snapshot.parent_snapshot_id is None
+    assert [entry.snapshot_id for entry in replaced.history()] == [original_snapshot.snapshot_id, snapshot.snapshot_id]
+    assert len(replaced.metadata.metadata_log) == len(table.metadata.metadata_log) + 1
+    assert replaced.scan().to_arrow().to_pylist() == [{"data": "3", "extra": True, "id": 3}]
+    assert replaced.scan(snapshot_id=original_snapshot.snapshot_id).to_arrow().to_pylist() == [
+        {"id": 1, "data": "1"},
+        {"id": 2, "data": "2"},
+    ]
+
+
+def test_replace_table_transaction_with_all_arguments(
+    catalog: Catalog, test_table_identifier: Identifier, tmp_path: Path
+) -> None:
+    table = _create_table_to_replace(catalog, test_table_identifier, properties={"keep": "a", "override": "b"})
+    table.append(_rows(table.schema(), 1))
+    location = f"file://{tmp_path}/replaced"
+
+    txn = catalog.replace_table_transaction(
+        test_table_identifier,
+        schema=REPLACE_TABLE_SCHEMA,
+        location=f"{location}/",
+        partition_spec=PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="data")),
+        sort_order=SortOrder(SortField(source_id=1, transform=IdentityTransform(), direction=SortDirection.DESC)),
+        # The format version can be given when it's unchanged
+        properties={"override": "c", "new": "d", TableProperties.FORMAT_VERSION: "2"},
+    )
+    txn.append(_rows(REPLACE_TABLE_SCHEMA, 2))
+    assert catalog.load_table(test_table_identifier).metadata == table.metadata
+
+    replaced = txn.commit_transaction()
+
+    assert replaced.spec() == PartitionSpec(
+        PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="data"), spec_id=1
+    )
+    assert replaced.sort_order() == SortOrder(
+        SortField(source_id=1, transform=IdentityTransform(), direction=SortDirection.DESC, null_order=NullOrder.NULLS_LAST),
+        order_id=1,
+    )
+    assert replaced.properties == {"keep": "a", "override": "c", "new": "d"}
+    assert replaced.location() == location
+    assert replaced.metadata_location.startswith(location)
+    assert all(task.file.file_path.startswith(location) for task in replaced.scan().plan_files())
+    assert replaced.scan().to_arrow().to_pylist() == [{"id": 2, "data": "2"}]
+
+
+def test_replace_table_transaction_requires_table_exists(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+
+    with pytest.raises(NoSuchTableError, match="Table does not exist: default.missing"):
+        catalog.replace_table_transaction(("default", "missing"), schema=REPLACE_TABLE_SCHEMA)
+
+
+def test_replace_table_transaction_without_writes(catalog: Catalog, test_table_identifier: Identifier) -> None:
+    table = _create_table_to_replace(catalog, test_table_identifier)
+    table.append(_rows(table.schema(), 1))
+    snapshot = table.current_snapshot()
+    assert snapshot is not None
+    table.manage_snapshots().create_tag(snapshot.snapshot_id, "tag").create_branch(snapshot.snapshot_id, "branch").commit()
+
+    replaced = catalog.replace_table_transaction(test_table_identifier, schema=REPLACE_TABLE_SCHEMA).commit_transaction()
+
+    # Only the main branch is removed
+    assert replaced.current_snapshot() is None
+    assert set(replaced.refs()) == {"tag", "branch"}
+    assert replaced.snapshots() == table.snapshots()
+    assert replaced.scan().to_arrow().num_rows == 0
+
+
+def test_replace_table_transaction_writes_branch(catalog: Catalog, test_table_identifier: Identifier) -> None:
+    table = _create_table_to_replace(catalog, test_table_identifier)
+    table.append(_rows(table.schema(), 1))
+    snapshot = table.current_snapshot()
+    assert snapshot is not None
+    table.manage_snapshots().create_branch(snapshot.snapshot_id, "branch").commit()
+
+    with catalog.replace_table_transaction(test_table_identifier, schema=REPLACE_TABLE_SCHEMA) as txn:
+        txn.append(_rows(REPLACE_TABLE_SCHEMA, 2), branch="branch")
+
+    replaced = catalog.load_table(test_table_identifier)
+    assert replaced.current_snapshot() is None
+    assert sorted(row["id"] for row in replaced.scan().use_ref("branch").to_arrow().to_pylist()) == [1, 2]
+
+
+def test_replace_table_transaction_reuses_nested_field_ids(catalog: Catalog, test_table_identifier: Identifier) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    catalog.create_table(
+        test_table_identifier,
+        Schema(
+            NestedField(field_id=1, name="id", field_type=LongType(), required=False),
+            NestedField(
+                field_id=2,
+                name="location",
+                field_type=StructType(
+                    NestedField(field_id=4, name="lat", field_type=DoubleType(), required=False),
+                    NestedField(field_id=5, name="long", field_type=DoubleType(), required=False),
+                ),
+                required=False,
+            ),
+            NestedField(
+                field_id=3,
+                name="points",
+                field_type=ListType(element_id=6, element_type=LongType(), element_required=False),
+                required=False,
+            ),
+        ),
+    )
+    schema = pa.schema(
+        [
+            pa.field("location", pa.struct([pa.field("alt", pa.float64()), pa.field("lat", pa.float64())])),
+            pa.field("points", pa.list_(pa.int64())),
+            pa.field("id", pa.int64()),
+        ]
+    )
+
+    replaced = catalog.replace_table_transaction(test_table_identifier, schema=schema).commit_transaction()
+
+    assert replaced.schema() == Schema(
+        NestedField(
+            field_id=2,
+            name="location",
+            field_type=StructType(
+                NestedField(field_id=7, name="alt", field_type=DoubleType(), required=False),
+                NestedField(field_id=4, name="lat", field_type=DoubleType(), required=False),
+            ),
+            required=False,
+        ),
+        NestedField(
+            field_id=3,
+            name="points",
+            field_type=ListType(element_id=6, element_type=LongType(), element_required=False),
+            required=False,
+        ),
+        NestedField(field_id=1, name="id", field_type=LongType(), required=False),
+    )
+    assert replaced.metadata.last_column_id == 7
+
+
+def test_replace_table_transaction_reuses_schema(catalog: Catalog, test_table_identifier: Identifier) -> None:
+    _create_table_to_replace(catalog, test_table_identifier)
+    catalog.replace_table_transaction(test_table_identifier, schema=REPLACE_TABLE_SCHEMA_WITH_EXTRA).commit_transaction()
+
+    replaced = catalog.replace_table_transaction(test_table_identifier, schema=REPLACE_TABLE_SCHEMA).commit_transaction()
+
+    assert replaced.schema().schema_id == 0
+    assert [schema.schema_id for schema in replaced.metadata.schemas] == [0, 1]
+    assert replaced.metadata.last_column_id == 3
+
+    # A new schema takes the ID after the highest, not after the current one
+    replaced = catalog.replace_table_transaction(
+        test_table_identifier, schema=Schema(REPLACE_TABLE_SCHEMA.fields[0])
+    ).commit_transaction()
+    assert replaced.schema().schema_id == 2
+
+
+def test_replace_table_transaction_identifier_fields(catalog: Catalog, test_table_identifier: Identifier) -> None:
+    _create_table_to_replace(catalog, test_table_identifier)
+    fields = (NestedField(field_id=1, name="id", field_type=LongType(), required=True), *REPLACE_TABLE_SCHEMA.fields[1:])
+
+    replaced = catalog.replace_table_transaction(
+        test_table_identifier, schema=Schema(*fields, identifier_field_ids=[1])
+    ).commit_transaction()
+    assert replaced.schema().identifier_field_ids == [1]
+
+    # A schema that only differs in its identifier fields isn't reused
+    replaced = catalog.replace_table_transaction(test_table_identifier, schema=Schema(*fields)).commit_transaction()
+    assert replaced.schema().schema_id == 2
+    assert replaced.schema().identifier_field_ids == []
+
+
+def test_replace_table_transaction_reuses_partition_specs_and_sort_orders(
+    catalog: Catalog, test_table_identifier: Identifier
+) -> None:
+    spec = REPLACE_TABLE_SPEC
+    sort_order = SortOrder(SortField(source_id=1, transform=IdentityTransform()))
+    _create_table_to_replace(catalog, test_table_identifier, partition_spec=spec, sort_order=sort_order)
+
+    # The table was created sorted, so it has no unsorted order yet
+    replaced = catalog.replace_table_transaction(test_table_identifier, schema=REPLACE_TABLE_SCHEMA).commit_transaction()
+    assert replaced.spec() == PartitionSpec(spec_id=1)
+    assert replaced.sort_order() == UNSORTED_SORT_ORDER
+    assert [sort_order.order_id for sort_order in replaced.metadata.sort_orders] == [1, 0]
+
+    replaced = catalog.replace_table_transaction(
+        test_table_identifier,
+        schema=REPLACE_TABLE_SCHEMA,
+        partition_spec=PartitionSpec(
+            PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="id"),
+            PartitionField(source_id=2, field_id=1001, transform=BucketTransform(4), name="data_bucket"),
+        ),
+        sort_order=sort_order,
+    ).commit_transaction()
+    assert replaced.spec() == PartitionSpec(
+        PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="id"),
+        PartitionField(source_id=2, field_id=1001, transform=BucketTransform(4), name="data_bucket"),
+        spec_id=2,
+    )
+    assert replaced.sort_order().order_id == 1
+
+    replaced = catalog.replace_table_transaction(
+        test_table_identifier, schema=REPLACE_TABLE_SCHEMA, partition_spec=spec
+    ).commit_transaction()
+    assert replaced.spec().spec_id == 0
+    assert replaced.metadata.last_partition_id == 1001
+    assert replaced.sort_order().order_id == 0
+    assert [sort_order.order_id for sort_order in replaced.metadata.sort_orders] == [1, 0]
+
+    replaced = catalog.replace_table_transaction(test_table_identifier, schema=REPLACE_TABLE_SCHEMA).commit_transaction()
+    assert replaced.spec().spec_id == 1
+    assert [spec.spec_id for spec in replaced.metadata.partition_specs] == [0, 1, 2]
+
+    # A new spec and sort order take the ID after the highest, not after the current one
+    replaced = catalog.replace_table_transaction(
+        test_table_identifier,
+        schema=REPLACE_TABLE_SCHEMA,
+        partition_spec=PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="data")),
+        sort_order=SortOrder(SortField(source_id=2)),
+    ).commit_transaction()
+    assert replaced.spec().spec_id == 3
+    assert replaced.sort_order().order_id == 2
+
+
+def test_replace_v1_table_transaction(catalog: Catalog, test_table_identifier: Identifier) -> None:
+    _create_table_to_replace(
+        catalog,
+        test_table_identifier,
+        partition_spec=PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="id")),
+        properties={TableProperties.FORMAT_VERSION: "1"},
+    )
+
+    replaced = catalog.replace_table_transaction(
+        test_table_identifier,
+        schema=REPLACE_TABLE_SCHEMA,
+        partition_spec=PartitionSpec(
+            PartitionField(source_id=2, field_id=1000, transform=BucketTransform(4), name="data_bucket")
+        ),
+    ).commit_transaction()
+
+    assert replaced.format_version == 1
+    # Partition fields can't be removed in v1, so the removed field is carried forward as void
+    assert replaced.spec() == PartitionSpec(
+        PartitionField(source_id=1, field_id=1000, transform=VoidTransform(), name="id"),
+        PartitionField(source_id=2, field_id=1001, transform=BucketTransform(4), name="data_bucket"),
+        spec_id=1,
+    )
+
+
+def test_replace_table_transaction_rejects_format_version_change(catalog: Catalog, test_table_identifier: Identifier) -> None:
+    _create_table_to_replace(catalog, test_table_identifier)
+
+    for format_version in ["1", "3"]:
+        with pytest.raises(ValueError, match=f"Cannot change the format version of a v2 table to v{format_version} in a replace"):
+            catalog.replace_table_transaction(
+                test_table_identifier, schema=REPLACE_TABLE_SCHEMA, properties={TableProperties.FORMAT_VERSION: format_version}
+            )
+
+
+def test_replace_table_transaction_rejects_invalid_definition(catalog: Catalog, test_table_identifier: Identifier) -> None:
+    _create_table_to_replace(catalog, test_table_identifier)
+
+    cases: list[tuple[dict[str, Any], type[Exception], str]] = [
+        (
+            {"schema": Schema(NestedField(field_id=1, name="ts", field_type=TimestampNanoType(), required=False))},
+            ValueError,
+            "timestamp_ns is only supported in 3 or higher. Current format version is: 2",
+        ),
+        (
+            {"partition_spec": PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=DayTransform(), name="day"))},
+            IcebergValidationError,
+            "Invalid source field data with type string for transform: day",
+        ),
+        (
+            {"sort_order": SortOrder(SortField(source_id=2, transform=DayTransform()))},
+            IcebergValidationError,
+            "Invalid source field data with type string for transform: day",
+        ),
+        (
+            {"properties": {TableProperties.ENCRYPTION_KEY_ID: "key"}},
+            ValueError,
+            r"Invalid properties for v2: \['encryption.key-id'\]",
+        ),
+    ]
+
+    # Rejected when the transaction is created, before anything is written
+    for kwargs, error, message in cases:
+        with pytest.raises(error, match=message):
+            catalog.replace_table_transaction(test_table_identifier, **{"schema": REPLACE_TABLE_SCHEMA, **kwargs})
+
+
+def test_replace_table_transaction_fails_on_concurrent_change(catalog: Catalog, test_table_identifier: Identifier) -> None:
+    def append(table: Table) -> None:
+        table.append(_rows(REPLACE_TABLE_SCHEMA, 1))
+
+    def append_and_create_branch(table: Table) -> None:
+        table.append(_rows(REPLACE_TABLE_SCHEMA, 1))
+        table.manage_snapshots().create_branch(table.metadata.snapshots[-1].snapshot_id, "branch").commit()
+
+    def replace(table: Table) -> None:
+        catalog.replace_table_transaction(table.name(), schema=REPLACE_TABLE_SCHEMA).commit_transaction()
+
+    cases: list[tuple[str, dict[str, Any], Callable[[Table], object], Callable[[Table], object], str]] = [
+        ("append", {}, append, lambda table: table.append(_rows(REPLACE_TABLE_SCHEMA, 2)), "branch main has changed"),
+        (
+            "first-append",
+            {},
+            lambda table: None,
+            lambda table: table.append(_rows(REPLACE_TABLE_SCHEMA, 2)),
+            "branch main was created",
+        ),
+        (
+            "append-to-branch",
+            {},
+            append_and_create_branch,
+            lambda table: table.append(_rows(REPLACE_TABLE_SCHEMA, 2), branch="branch"),
+            "branch branch has changed",
+        ),
+        ("replace", {}, append, replace, "branch or tag main is missing"),
+        (
+            "add-column",
+            {},
+            append,
+            lambda table: table.update_schema().add_column("extra", BooleanType()).commit(),
+            "last assigned field id has changed",
+        ),
+        (
+            "rename-column",
+            {},
+            append,
+            lambda table: table.update_schema().rename_column("data", "payload").commit(),
+            "current schema id has changed",
+        ),
+        (
+            "add-partition-field",
+            {},
+            append,
+            lambda table: table.update_spec().add_identity("data").commit(),
+            "last assigned partition id has changed",
+        ),
+        (
+            "remove-partition-field",
+            {"partition_spec": REPLACE_TABLE_SPEC},
+            append,
+            lambda table: table.update_spec().remove_field("id").commit(),
+            "default spec id has changed",
+        ),
+        (
+            "sort-order",
+            {},
+            append,
+            lambda table: table.update_sort_order().asc("id", IdentityTransform()).commit(),
+            "default sort order id has changed",
+        ),
+    ]
+
+    for label, create, setup, concurrent_change, message in cases:
+        identifier = (*test_table_identifier[:-1], f"{test_table_identifier[-1]}_{label.replace('-', '_')}")
+        setup(_create_table_to_replace(catalog, identifier, **create))
+        txn = catalog.replace_table_transaction(identifier, schema=REPLACE_TABLE_SCHEMA)
+        txn.append(_rows(REPLACE_TABLE_SCHEMA, 3))
+        staged_snapshot = txn.table_metadata.current_snapshot()
+        assert staged_snapshot is not None
+        concurrent_change(catalog.load_table(identifier))
+        changed = catalog.load_table(identifier)
+
+        with pytest.raises(CommitFailedException, match=message):
+            txn.commit_transaction()
+
+        assert catalog.load_table(identifier).metadata == changed.metadata, label
+        # The replace didn't land, so its files are deleted
+        assert not changed.io.new_input(staged_snapshot.manifest_list).exists(), label
+        with pytest.raises(RuntimeError, match="This transaction failed to commit and cannot be reused"):
+            txn.commit_transaction()
+
+
+def test_replace_table_transaction_fails_on_change_through_table_it_was_created_from(
+    catalog: Catalog, test_table_identifier: Identifier
+) -> None:
+    def append(table: Table) -> None:
+        table.append(_rows(REPLACE_TABLE_SCHEMA, 2))
+
+    def append_elsewhere_and_refresh(table: Table) -> None:
+        catalog.load_table(table.name()).append(_rows(REPLACE_TABLE_SCHEMA, 2))
+        table.refresh()
+
+    def add_column(table: Table) -> None:
+        table.update_schema().add_column("other", StringType()).commit()
+
+    cases: list[tuple[str, Schema, Callable[[Table], None], str]] = [
+        ("append", REPLACE_TABLE_SCHEMA, append, "branch main has changed"),
+        ("refresh", REPLACE_TABLE_SCHEMA, append_elsewhere_and_refresh, "branch main has changed"),
+        ("add-column", REPLACE_TABLE_SCHEMA_WITH_EXTRA, add_column, "last assigned field id has changed"),
+    ]
+
+    for label, schema, change, message in cases:
+        identifier = (*test_table_identifier[:-1], f"{test_table_identifier[-1]}_{label.replace('-', '_')}")
+        table = _create_table_to_replace(catalog, identifier)
+        table.append(_rows(table.schema(), 1))
+        txn = ReplaceTableTransaction(table, schema)
+        change(table)
+        changed = catalog.load_table(identifier)
+        # Writes in the transaction still build on the table as it was when the transaction was created
+        txn.append(_rows(schema, 3))
+
+        with pytest.raises(CommitFailedException, match=message):
+            txn.commit_transaction()
+
+        assert catalog.load_table(identifier).metadata == changed.metadata, label
+
+
+def test_replace_table_transaction_without_writes_fails_on_concurrently_created_main(
+    catalog: Catalog, test_table_identifier: Identifier
+) -> None:
+    _create_table_to_replace(catalog, test_table_identifier)
+    txn = catalog.replace_table_transaction(test_table_identifier, schema=REPLACE_TABLE_SCHEMA)
+    catalog.load_table(test_table_identifier).append(_rows(REPLACE_TABLE_SCHEMA, 1))
+
+    # The replace neither removes nor writes main, which didn't exist when it was created
+    with pytest.raises(CommitFailedException, match="branch main was created concurrently"):
+        txn.commit_transaction()
+
+
+def test_replace_table_transaction_fails_on_concurrent_change_to_tag_it_removes(
+    catalog: Catalog, test_table_identifier: Identifier
+) -> None:
+    table = _create_table_to_replace(catalog, test_table_identifier)
+    table.append(_rows(table.schema(), 1))
+    table.append(_rows(table.schema(), 2))
+    first, second = table.snapshots()
+    table.manage_snapshots().create_tag(first.snapshot_id, "tag").commit()
+    txn = catalog.replace_table_transaction(test_table_identifier, schema=REPLACE_TABLE_SCHEMA)
+    ManageSnapshots(transaction=txn).remove_tag("tag").commit()
+    catalog.load_table(test_table_identifier).manage_snapshots().remove_tag("tag").create_tag(second.snapshot_id, "tag").commit()
+
+    with pytest.raises(CommitFailedException, match=f"tag tag has changed: expected id {first.snapshot_id}"):
+        txn.commit_transaction()
+
+
+def test_replace_table_transaction_fails_on_concurrent_creation_of_branch_it_writes(
+    catalog: Catalog, test_table_identifier: Identifier
+) -> None:
+    table = _create_table_to_replace(catalog, test_table_identifier)
+    table.append(_rows(table.schema(), 1))
+    snapshot = table.current_snapshot()
+    assert snapshot is not None
+    txn = catalog.replace_table_transaction(test_table_identifier, schema=REPLACE_TABLE_SCHEMA)
+    txn.append(_rows(REPLACE_TABLE_SCHEMA, 2), branch="new")
+    catalog.load_table(test_table_identifier).manage_snapshots().create_branch(snapshot.snapshot_id, "new").commit()
+
+    with pytest.raises(CommitFailedException, match="branch new was created concurrently"):
+        txn.commit_transaction()
+
+
+def test_replace_table_transaction_keeps_files_when_commit_outcome_is_unknown(
+    catalog: Catalog, test_table_identifier: Identifier
+) -> None:
+    _create_table_to_replace(catalog, test_table_identifier)
+    txn = catalog.replace_table_transaction(test_table_identifier, schema=REPLACE_TABLE_SCHEMA)
+    txn.append(_rows(REPLACE_TABLE_SCHEMA, 1))
+    real_commit = catalog.commit_table
+
+    def commit_then_lose_response(*args: Any, **kwargs: Any) -> Any:
+        real_commit(*args, **kwargs)
+        raise CommitStateUnknownException("response lost after the commit landed")
+
+    with patch.object(catalog, "commit_table", side_effect=commit_then_lose_response):
+        with pytest.raises(CommitStateUnknownException):
+            txn.commit_transaction()
+
+    # The commit landed, so its files must still be there
+    assert catalog.load_table(test_table_identifier).scan().to_arrow().to_pylist() == [{"id": 1, "data": "1"}]
+    with pytest.raises(RuntimeError, match="This transaction failed to commit and cannot be reused"):
+        txn.commit_transaction()
+
+
+def test_replace_table_transaction_that_landed_but_was_reported_failed_keeps_its_files(
+    catalog: Catalog, test_table_identifier: Identifier
+) -> None:
+    _create_table_to_replace(catalog, test_table_identifier)
+    txn = catalog.replace_table_transaction(test_table_identifier, schema=REPLACE_TABLE_SCHEMA)
+    txn.append(_rows(REPLACE_TABLE_SCHEMA, 1))
+    real_commit = catalog.commit_table
+
+    def commit_then_report_failure(*args: Any, **kwargs: Any) -> Any:
+        real_commit(*args, **kwargs)
+        raise CommitFailedException("response lost after the commit landed")
+
+    with patch.object(catalog, "commit_table", side_effect=commit_then_report_failure):
+        replaced = txn.commit_transaction()
+
+    # The staged snapshot is in the table, so the commit landed
+    assert replaced.scan().to_arrow().to_pylist() == [{"id": 1, "data": "1"}]
+    assert catalog.load_table(test_table_identifier).scan().to_arrow().to_pylist() == [{"id": 1, "data": "1"}]
+
+
+def test_replace_table_transaction_commits_later_changes_like_any_transaction(
+    catalog: Catalog, test_table_identifier: Identifier
+) -> None:
+    _create_table_to_replace(catalog, test_table_identifier)
+    txn = catalog.replace_table_transaction(test_table_identifier, schema=REPLACE_TABLE_SCHEMA)
+    txn.append(_rows(REPLACE_TABLE_SCHEMA, 1))
+    txn.commit_transaction()
+
+    txn.append(_rows(REPLACE_TABLE_SCHEMA, 2))
+    catalog.load_table(test_table_identifier).append(_rows(REPLACE_TABLE_SCHEMA, 3))
+    txn.commit_transaction()
+
+    # The append is retried on top of the concurrent one rather than failing, and the replace isn't redone
+    rows = catalog.load_table(test_table_identifier).scan().to_arrow().to_pylist()
+    assert sorted(row["id"] for row in rows) == [1, 2, 3]
 
 
 def test_create_table_default_sort_order(
