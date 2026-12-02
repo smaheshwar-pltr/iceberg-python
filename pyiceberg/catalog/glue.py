@@ -17,8 +17,9 @@
 
 
 import logging
+import uuid
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from typing import (
     TYPE_CHECKING,
@@ -73,6 +74,7 @@ from pyiceberg.schema import Schema, SchemaVisitor, visit
 from pyiceberg.serializers import FromInputFile, ToOutputFile
 from pyiceberg.table import (
     CommitTableResponse,
+    StagedTable,
     Table,
 )
 from pyiceberg.table.metadata import TableMetadata
@@ -348,13 +350,14 @@ def _register_glue_catalog_id_with_glue_client(glue: "GlueClient", glue_catalog_
     event_system.register("provide-client-params.glue", add_glue_catalog_id)
 
 
-# Whether Glue rejected each attempt of the update whose commit status is being checked
-_glue_update_attempts: ContextVar[list[bool] | None] = ContextVar("_glue_update_attempts", default=None)
+# Whether Glue rejected each attempt of the write whose commit status is being checked
+_glue_write_attempts: ContextVar[list[bool] | None] = ContextVar("_glue_write_attempts", default=None)
 
 # Errors with which Glue refuses a request without applying it. Others, such as timeouts, don't show whether it did.
 _GLUE_REJECTION_CODES = frozenset(
     {
         "AccessDeniedException",
+        "AlreadyExistsException",
         "ConcurrentModificationException",
         "EntityNotFoundException",
         "InvalidInputException",
@@ -370,8 +373,8 @@ def _is_rejection(response: Mapping[str, Any]) -> bool:
 
 
 def _record_attempt(response: tuple[Any, Mapping[str, Any]] | None = None, **kwargs: Any) -> None:
-    """Record whether Glue rejected an attempt of the update whose commit status is being checked."""
-    if (attempts := _glue_update_attempts.get()) is not None:
+    """Record whether Glue rejected an attempt of the write whose commit status is being checked."""
+    if (attempts := _glue_write_attempts.get()) is not None:
         attempts.append(response is not None and _is_rejection(response[1]))
 
 
@@ -427,9 +430,10 @@ class GlueCatalog(MetastoreCatalog):
             if glue_catalog_id := properties.get(GLUE_ID):
                 _register_glue_catalog_id_with_glue_client(self.glue, glue_catalog_id)
 
-        self.glue.meta.events.register(
-            "needs-retry.glue.UpdateTable", _record_attempt, unique_id="pyiceberg-record-update-attempt"
-        )
+        for operation in ("CreateTable", "UpdateTable"):
+            self.glue.meta.events.register(
+                f"needs-retry.glue.{operation}", _record_attempt, unique_id=f"pyiceberg-record-{operation}-attempt"
+            )
 
     def _convert_glue_to_iceberg(self, glue_table: "TableTypeDef") -> Table:
         if (database_name := glue_table.get("DatabaseName")) is None:
@@ -467,28 +471,56 @@ class GlueCatalog(MetastoreCatalog):
             catalog=self,
         )
 
-    def _create_glue_table(self, database_name: str, table_name: str, table_input: "TableInputTypeDef") -> None:
+    def _create_glue_table(
+        self, database_name: str, table_name: str, table_input: "TableInputTypeDef", *, staged_table: StagedTable | None
+    ) -> None:
+        """Create a Glue table.
+
+        Args:
+            database_name: The Glue database to create the table in.
+            table_name: The name of the table.
+            table_input: The Glue table to create.
+            staged_table: The staged table whose new metadata location the table input points at, to check whether a failed
+                request created the table anyway. None skips the check, when the table input points at existing metadata,
+                as for a register or rename, or at none, as for a new S3 Tables table.
+        """
+        status_check = (
+            self._check_commit_status(database_name, table_name, staged_table.metadata_location, staged_table.metadata.table_uuid)
+            if staged_table is not None
+            else nullcontext()
+        )
         try:
-            self.glue.create_table(DatabaseName=database_name, TableInput=table_input)
+            with status_check:
+                self.glue.create_table(DatabaseName=database_name, TableInput=table_input)
         except self.glue.exceptions.AlreadyExistsException as e:
             raise TableAlreadyExistsError(f"Table {database_name}.{table_name} already exists") from e
         except self.glue.exceptions.EntityNotFoundException as e:
             raise NoSuchNamespaceError(f"Database {database_name} does not exist") from e
 
     @contextmanager
-    def _check_commit_status(self, database_name: str, table_name: str, metadata_location: str) -> Iterator[None]:
-        """Check whether a Glue update that fails was committed anyway.
+    def _check_commit_status(
+        self, database_name: str, table_name: str, metadata_location: str, new_table_uuid: uuid.UUID | None = None
+    ) -> Iterator[None]:
+        """Check whether a Glue write that fails was committed anyway.
 
-        Glue may have applied an update that failed without a response, with a server error, or with a timeout. The client
+        Glue may have applied a write that failed without a response, with a server error, or with a timeout. The client
         also retries failed requests, so a request that Glue applied but whose response was lost is sent again, and the
-        retry may be rejected because the table is no longer at the expected version. So the error is only raised as is
-        if Glue rejected every attempt. Otherwise, the update succeeds if the table confirms it.
+        retry may be rejected, for example because the table is no longer at the expected version. So the error is raised
+        as is if Glue rejected every attempt, or if a create that the table doesn't confirm failed because the table
+        exists. Otherwise, the write succeeds if the table confirms it.
+
+        Args:
+            database_name: The Glue database of the table.
+            table_name: The name of the table.
+            metadata_location: The new metadata location that the write points the table at.
+            new_table_uuid: The table UUID of a table that the write creates, which confirms the create even after its
+                metadata location has left the metadata log.
 
         Raises:
-            CommitStateUnknownException: If Glue may have applied the update, but the table doesn't confirm it.
+            CommitStateUnknownException: If Glue may have applied the write, but the table doesn't confirm it.
         """
         attempts: list[bool] = []
-        token = _glue_update_attempts.set(attempts)
+        token = _glue_write_attempts.set(attempts)
         try:
             yield
         except Exception as e:
@@ -502,29 +534,40 @@ class GlueCatalog(MetastoreCatalog):
                 exc_info=logger.isEnabledFor(logging.DEBUG),
             )
             try:
-                committed = self._is_committed(database_name, table_name, metadata_location)
+                committed = self._is_committed(database_name, table_name, metadata_location, new_table_uuid)
             except Exception as check_error:
                 raise CommitStateUnknownException(
                     f"Cannot determine whether the commit to {database_name}.{table_name} succeeded: {e}. "
                     f"Checking the table failed: {check_error}"
                 ) from check_error
             if not committed:
-                # A landed update may have left the table's history since, for example when the metadata log was trimmed
+                if (
+                    isinstance(e, ClientError)
+                    and e.operation_name == "CreateTable"
+                    and e.response.get("Error", {}).get("Code") == "AlreadyExistsException"
+                ):
+                    # Another table holds the name, and no create path deletes files on TableAlreadyExistsError
+                    raise
+                # A landed write may have left the table's history since, for example when the metadata log was trimmed
                 raise CommitStateUnknownException(
                     f"Cannot determine whether the commit to {database_name}.{table_name} succeeded: {e}"
                 ) from e
             logger.info(f"Commit to {database_name}.{table_name} succeeded")
         finally:
-            _glue_update_attempts.reset(token)
+            _glue_write_attempts.reset(token)
 
-    def _is_committed(self, database_name: str, table_name: str, metadata_location: str) -> bool:
-        """Return whether the metadata location is the table's current one or in its metadata log."""
+    def _is_committed(
+        self, database_name: str, table_name: str, metadata_location: str, new_table_uuid: uuid.UUID | None
+    ) -> bool:
+        """Return whether the table confirms the metadata location, or for a new table, its table UUID."""
         current_location = self._get_glue_table(database_name, table_name).get("Parameters", {}).get(METADATA_LOCATION)
         if current_location == metadata_location:
             return True
         if current_location is None:
             return False
         metadata = FromInputFile.table_metadata(self._load_file_io(location=current_location).new_input(current_location))
+        if new_table_uuid is not None:
+            return metadata.table_uuid == new_table_uuid
         return any(entry.metadata_file == metadata_location for entry in metadata.metadata_log)
 
     def _update_glue_table(
@@ -620,6 +663,7 @@ class GlueCatalog(MetastoreCatalog):
                 "Name": table_name,
                 "Parameters": {"format": "ICEBERG"},
             },
+            staged_table=None,
         )
 
         try:
@@ -706,6 +750,8 @@ class GlueCatalog(MetastoreCatalog):
             AlreadyExistsError: If a table with the name already exists.
             ValueError: If the identifier is invalid, no path is given to store metadata,
                 or a location is specified for an S3 Tables table.
+            CommitStateUnknownException: If creating the table in Glue failed and whether it was created cannot be
+                determined.
 
         """
         database_name, table_name = self.identifier_to_database_and_table(identifier)
@@ -733,7 +779,9 @@ class GlueCatalog(MetastoreCatalog):
         table_input = _construct_table_input(
             table_name, staged_table.metadata_location, staged_table.metadata.properties, staged_table.metadata
         )
-        self._create_glue_table(database_name=database_name, table_name=table_name, table_input=table_input)
+        self._create_glue_table(
+            database_name=database_name, table_name=table_name, table_input=table_input, staged_table=staged_table
+        )
 
         return Table(
             identifier=self.identifier_to_tuple(identifier),
@@ -767,7 +815,7 @@ class GlueCatalog(MetastoreCatalog):
         file = io.new_input(metadata_location)
         metadata = FromInputFile.table_metadata(file)
         table_input = _construct_table_input(table_name, metadata_location, properties, metadata)
-        self._create_glue_table(database_name=database_name, table_name=table_name, table_input=table_input)
+        self._create_glue_table(database_name=database_name, table_name=table_name, table_input=table_input, staged_table=None)
         return self.load_table(identifier=identifier)
 
     @override
@@ -851,7 +899,12 @@ class GlueCatalog(MetastoreCatalog):
                 properties=updated_staged_table.properties,
                 metadata=updated_staged_table.metadata,
             )
-            self._create_glue_table(database_name=database_name, table_name=table_name, table_input=create_table_input)
+            self._create_glue_table(
+                database_name=database_name,
+                table_name=table_name,
+                table_input=create_table_input,
+                staged_table=updated_staged_table,
+            )
 
         return CommitTableResponse(
             metadata=updated_staged_table.metadata, metadata_location=updated_staged_table.metadata_location
@@ -935,7 +988,9 @@ class GlueCatalog(MetastoreCatalog):
             ) from e
 
         rename_table_input = _construct_rename_table_input(to_table_name=to_table_name, glue_table=glue_table)
-        self._create_glue_table(database_name=to_database_name, table_name=to_table_name, table_input=rename_table_input)
+        self._create_glue_table(
+            database_name=to_database_name, table_name=to_table_name, table_input=rename_table_input, staged_table=None
+        )
 
         try:
             self.drop_table(from_identifier)

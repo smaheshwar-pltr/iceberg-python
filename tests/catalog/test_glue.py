@@ -26,7 +26,7 @@ import pyarrow as pa
 import pytest
 from botocore.awsrequest import AWSPreparedRequest, AWSResponse
 from botocore.credentials import AssumeRoleCredentialFetcher
-from botocore.exceptions import ReadTimeoutError
+from botocore.exceptions import ClientError, ReadTimeoutError
 from moto import mock_aws
 
 from pyiceberg.catalog import _get_aws_session_with_assumed_role
@@ -45,8 +45,9 @@ from pyiceberg.exceptions import (
 from pyiceberg.io.pyarrow import schema_to_pyarrow
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
+from pyiceberg.table import Table
 from pyiceberg.transforms import IdentityTransform
-from pyiceberg.typedef import Properties
+from pyiceberg.typedef import Identifier, Properties
 from pyiceberg.types import IntegerType
 from tests.conftest import (
     BUCKET_NAME,
@@ -123,8 +124,11 @@ def _patch_moto_for_table_versions(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(GlueResponse, "update_table", _update_table_with_version_check)
 
 
-def _retry_first_attempt(catalog: GlueCatalog, before_retry: Callable[[], None] | None = None) -> None:
-    """Make the client send the next update a second time, as when the response to its first attempt is lost."""
+def _retry_first_attempt(
+    catalog: GlueCatalog, before_retry: Callable[[], None] | None = None, operation: str = "UpdateTable"
+) -> None:
+    """Make the client send the next request for the operation a second time, as when the response to its first attempt
+    is lost."""
     retried = False
 
     def needs_retry(attempts: int, **kwargs: Any) -> int | None:
@@ -136,7 +140,7 @@ def _retry_first_attempt(catalog: GlueCatalog, before_retry: Callable[[], None] 
             before_retry()
         return 0
 
-    catalog.glue.meta.events.register_first("needs-retry.glue.UpdateTable", needs_retry)
+    catalog.glue.meta.events.register_first(f"needs-retry.glue.{operation}", needs_retry)
 
 
 class _RawResponse(BytesIO):
@@ -154,8 +158,9 @@ def _answer_first_attempt(
     catalog: GlueCatalog,
     answer: Callable[[AWSPreparedRequest], AWSResponse],
     before_answer: Callable[[], None] | None = None,
+    operation: str = "UpdateTable",
 ) -> None:
-    """Answer the first attempt of the next update in place of Glue."""
+    """Answer the first attempt of the next request for the operation in place of Glue."""
     answered = False
 
     def before_send(request: AWSPreparedRequest, **kwargs: Any) -> AWSResponse | None:
@@ -170,7 +175,7 @@ def _answer_first_attempt(
         request.url = "https://answered.invalid/"
         return response
 
-    catalog.glue.meta.events.register_first("before-send.glue.UpdateTable", before_send)
+    catalog.glue.meta.events.register_first(f"before-send.glue.{operation}", before_send)
 
 
 def _raise_read_timeout(request: AWSPreparedRequest) -> AWSResponse:
@@ -1461,6 +1466,232 @@ def test_commit_table_retried_update_that_landed_without_attempt_record_succeeds
     table.transaction().set_properties(owner="pyiceberg").commit_transaction()
 
     assert test_catalog.load_table(identifier).properties["owner"] == "pyiceberg"
+
+
+@mock_aws
+@pytest.mark.parametrize(
+    "create",
+    [
+        pytest.param(lambda catalog, identifier, schema: catalog.create_table(identifier, schema), id="create-table"),
+        pytest.param(
+            lambda catalog, identifier, schema: catalog.create_table_transaction(identifier, schema).commit_transaction(),
+            id="create-table-transaction",
+        ),
+    ],
+)
+def test_create_table_retried_request_that_landed(
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    database_name: str,
+    table_name: str,
+    create: Callable[[GlueCatalog, Identifier, Schema], Table],
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = _glue_catalog(moto_endpoint_url, database_name)
+
+    # The first attempt creates the table, so Glue rejects the retry because the table exists
+    _retry_first_attempt(test_catalog, operation="CreateTable")
+    table = create(test_catalog, identifier, table_schema_simple)
+
+    assert test_catalog.load_table(identifier).metadata_location == table.metadata_location
+
+
+@mock_aws
+def test_create_table_retried_request_whose_location_left_the_metadata_log(
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = _glue_catalog(moto_endpoint_url, database_name)
+
+    def set_properties_on_top() -> None:
+        # Two commits on top of the new table push its first metadata location out of the metadata log
+        other_table = _other_writer(test_catalog).load_table(identifier)
+        other_table.transaction().set_properties(first="value").commit_transaction()
+        other_table.transaction().set_properties(second="value").commit_transaction()
+
+    # The first attempt creates the table, so Glue rejects the retry because the table exists
+    _retry_first_attempt(test_catalog, before_retry=set_properties_on_top, operation="CreateTable")
+    table = test_catalog.create_table(identifier, table_schema_simple, properties={"write.metadata.previous-versions-max": "1"})
+
+    assert test_catalog.load_table(identifier).metadata.table_uuid == table.metadata.table_uuid
+
+
+@mock_aws
+def test_create_table_retried_request_with_failed_status_check_has_unknown_state(
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    test_catalog = _glue_catalog(moto_endpoint_url, database_name)
+
+    def deny_get_table(**kwargs: Any) -> None:
+        raise ClientError(
+            {"Error": {"Code": "AccessDeniedException", "Message": "Denied"}, "ResponseMetadata": {"HTTPStatusCode": 400}},
+            "GetTable",
+        )
+
+    # The first attempt creates the table, so Glue rejects the retry, and the commit status can't be checked
+    _retry_first_attempt(test_catalog, operation="CreateTable")
+    test_catalog.glue.meta.events.register("before-call.glue.GetTable", deny_get_table)
+
+    with pytest.raises(CommitStateUnknownException):
+        test_catalog.create_table((database_name, table_name), table_schema_simple)
+
+
+@mock_aws
+@pytest.mark.parametrize(
+    "create_other_table",
+    [
+        pytest.param(lambda catalog, identifier, schema: catalog.create_table(identifier, schema), id="iceberg-table"),
+        pytest.param(
+            lambda catalog, identifier, schema: boto3.client("glue", region_name="us-east-1").create_table(
+                DatabaseName=identifier[0], TableInput={"Name": identifier[1]}
+            ),
+            id="glue-table",
+        ),
+    ],
+)
+def test_create_table_that_conflicts_after_server_error_raises_already_exists(
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    database_name: str,
+    table_name: str,
+    create_other_table: Callable[[GlueCatalog, Identifier, Schema], object],
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = _glue_catalog(moto_endpoint_url, database_name)
+
+    def create_table_concurrently() -> None:
+        create_other_table(_other_writer(test_catalog), identifier, table_schema_simple)
+
+    # Glue fails the first attempt with a server error while another writer creates the table, then rejects the retry
+    # because the table exists. The table isn't this one, so it already existed or replaced this one.
+    _answer_first_attempt(test_catalog, _server_error, before_answer=create_table_concurrently, operation="CreateTable")
+    _retry_first_attempt(test_catalog, operation="CreateTable")
+
+    with pytest.raises(TableAlreadyExistsError):
+        test_catalog.create_table(identifier, table_schema_simple)
+
+
+@mock_aws
+def test_create_table_if_not_exists_that_conflicts_after_server_error(
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = _glue_catalog(moto_endpoint_url, database_name)
+    other_tables: list[Table] = []
+
+    def create_table_concurrently() -> None:
+        other_tables.append(_other_writer(test_catalog).create_table(identifier, table_schema_simple))
+
+    # Another writer creates the table while Glue fails the first attempt with a server error
+    _answer_first_attempt(test_catalog, _server_error, before_answer=create_table_concurrently, operation="CreateTable")
+    _retry_first_attempt(test_catalog, operation="CreateTable")
+    table = test_catalog.create_table_if_not_exists(identifier, table_schema_simple)
+
+    assert table.metadata_location == other_tables[0].metadata_location
+
+
+@mock_aws
+def test_create_table_that_failed_without_being_applied_has_unknown_state(
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = _glue_catalog(moto_endpoint_url, database_name, **{"glue.max-retries": 0})
+
+    # Glue may still apply a create that failed without being rejected
+    _answer_first_attempt(test_catalog, _raise_read_timeout, operation="CreateTable")
+    with pytest.raises(CommitStateUnknownException):
+        test_catalog.create_table(identifier, table_schema_simple)
+
+    assert not test_catalog.table_exists(identifier)
+
+
+@mock_aws
+def test_create_table_into_missing_database_raises_no_such_namespace(
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    table_name: str,
+) -> None:
+    test_catalog = GlueCatalog("glue", **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}"})
+
+    # Glue rejects the only attempt, which proves that it didn't create the table
+    with pytest.raises(NoSuchNamespaceError):
+        test_catalog.create_table(
+            ("missing_database", table_name), table_schema_simple, location=f"s3://{BUCKET_NAME}/{table_name}"
+        )
+
+
+@mock_aws
+def test_commit_table_update_rejected_as_existing_after_server_error_has_unknown_state(
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = _glue_catalog(moto_endpoint_url, database_name, **{"glue.max-retries": 1})
+    table = test_catalog.create_table(identifier, table_schema_simple)
+    answers = iter([_server_error, lambda request: _glue_error_response(request, 400, "AlreadyExistsException")])
+
+    def answer(request: AWSPreparedRequest, **kwargs: Any) -> AWSResponse:
+        response = next(answers)(request)
+        request.url = "https://answered.invalid/"
+        return response
+
+    # Glue fails the first attempt with a server error, then rejects the retry because a table exists. An ambiguous update
+    # stays unknown, since the fallback for an existing table only applies to creates.
+    test_catalog.glue.meta.events.register_first("before-send.glue.UpdateTable", answer)
+    _retry_first_attempt(test_catalog)
+
+    with pytest.raises(CommitStateUnknownException):
+        table.transaction().set_properties(owner="pyiceberg").commit_transaction()
+
+
+@mock_aws
+def test_rename_table_that_conflicts_after_server_error_raises_already_exists(
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    from_identifier = (database_name, table_name)
+    to_identifier = (database_name, f"{table_name}_renamed")
+    test_catalog = _glue_catalog(moto_endpoint_url, database_name)
+    test_catalog.create_table(from_identifier, table_schema_simple)
+
+    def rename_table_concurrently() -> None:
+        _other_writer(test_catalog).rename_table(from_identifier, to_identifier)
+
+    # Another writer renames the table to the same name during the first attempt. Its table has the metadata that this
+    # rename would create, so finding that metadata doesn't show that this rename created the table.
+    _answer_first_attempt(test_catalog, _server_error, before_answer=rename_table_concurrently, operation="CreateTable")
+    _retry_first_attempt(test_catalog, operation="CreateTable")
+
+    with pytest.raises(TableAlreadyExistsError):
+        test_catalog.rename_table(from_identifier, to_identifier)
+
+    assert not test_catalog.table_exists(from_identifier)
+    assert test_catalog.table_exists(to_identifier)
 
 
 @mock_aws
